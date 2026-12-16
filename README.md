@@ -4,6 +4,15 @@ OpenChomper is the open-source firmware for **CHOMPER**, a small camera-guided r
 
 The robot is deliberately simple. An OpenMV H7 camera does all of the vision and high-level control, and a Teensy 4.0 handles motor output and safety. There is no single-board computer, no ROS and no map: every frame is turned straight into a pair of wheel speeds.
 
+<p align="center">
+  <img src="docs/assets/algorithm_demo.gif" width="480"
+       alt="Simulation, not robot footage: the unmodified openmv/main.py steering a simulated robot along a synthetic track with a yellow left tape, a blue right tape and one purple box. The corrected camera view shows the sampling grid, detected lane points and the red steering vector. Below are a course map, the left and right wheel commands and the heading error.">
+  <br>
+  <em><b>Simulation, not robot footage:</b> the unmodified <code>openmv/main.py</code> driving a synthetic track in closed loop on a desktop emulator of the OpenMV.</em>
+</p>
+
+For a step-by-step explanation of the algorithm, with figures and diagrams, see **[docs/ALGORITHM.md](docs/ALGORITHM.md)**.
+
 ## Purpose
 
 This repository is meant as a compact, readable reference for anyone starting out in DRC or a similar line-following race. It shows how to:
@@ -66,7 +75,11 @@ If your motors end up swapped or spinning the wrong way, do not rewire and do no
 
 ## How the Vision Pipeline Works
 
-All of this runs on the OpenMV in [`openmv/main.py`](openmv/main.py), once per frame, at QQVGA resolution (160x120).
+All of this runs on the OpenMV in [`openmv/main.py`](openmv/main.py), once per frame, at QQVGA resolution (160x120). [docs/ALGORITHM.md](docs/ALGORITHM.md) covers each step in more depth.
+
+![The vision pipeline on a real CHOMPER frame](docs/assets/pipeline.png)
+
+*The unmodified `main.py` run on a real frame from CHOMPER's camera: (a) frame, (b) masks with the shipped example thresholds (the near-white yellow tape is missed), (c) a tweaked yellow threshold, which also picks up floor glare, (d) sampling grid, (e) lane points and steering vector, (f) resulting commands. The frame already appears perspective-corrected, so `rotation_corr` was set to the identity. See [docs/ALGORITHM.md](docs/ALGORITHM.md#4-colour-masks) for details.*
 
 1. **Perspective correction.** `rotation_corr(corners=PERSPECTIVE_CORNERS)` warps a quadrilateral of the raw frame into a top-down view of the track in front of the robot. The robot's reference point is `POSITION = (80, 100)` in that corrected view.
 2. **Colour masks.** The image is thresholded in LAB space three times: blue for the right lane, yellow for the left lane and purple for obstacles. Each mask is cleaned up with a dilate followed by an erode.
@@ -77,12 +90,12 @@ All of this runs on the OpenMV in [`openmv/main.py`](openmv/main.py), once per f
 
    The centroid of the largest blob in each cell becomes a lane point. This keeps the result stable when lines are broken, curved or partly out of view.
 4. **Obstacles.** The largest purple blob in `OBSTACLE_ROI` is assigned to the left or right lane, based on which lane is more visible and how far the obstacle is from it. It is then added to that lane's points several times (`OBSTACLE_BASE_WEIGHT`, plus more for large obstacles), so the robot treats it as part of that boundary and steers around it.
-5. **Steering vector.** Each lane point produces a vector: the offset from `POSITION` to the point, rotated 90 degrees (left and right lanes rotate in opposite directions) and divided by a clamped distance term, so nearer points pull harder. This works like a simple potential field. The averaged sum gives a forward component and a lateral component. Their angle is the **heading error**, and their magnitude (clamped to `[MIN_VECTOR_MAG, MAX_VECTOR_MAG]`) scales the forward speed between `MIN_SPEED` and `MAX_SPEED`. If the vector points backwards, the heading error saturates at +/-90 degrees.
+5. **Steering vector.** Each lane point produces a vector: the offset from `POSITION` to the point, rotated 90 degrees (left and right lanes rotate in opposite directions) and divided by a clamped distance term, so nearer points pull harder. This works like a simple potential field. The averaged sum gives a forward component and a lateral component. Their angle is the **heading error**. Their magnitude `mod` (clamped to `[MIN_VECTOR_MAG, MAX_VECTOR_MAG]`) sets the forward speed `MIN_SPEED + mod / MAX_VECTOR_MAG * (MAX_SPEED - MIN_SPEED)`, which works out to roughly 48 to 77 with the defaults. If the vector points backwards, the heading error saturates at +/-90 degrees.
 6. **PID and mixing.** The error `sin(heading)` feeds a PID that runs once per frame:
    - inside `HEADING_DEADBAND` (5 degrees), the robot drives straight at no less than `STRAIGHT_SPEED_FRACTION * MAX_SPEED` and the PID is reset,
    - at or beyond `SPIN_TURN_ANGLE` (85 degrees), it turns on the spot at `PURE_TURN_SPEED`,
    - otherwise `left = base - pid` and `right = base + pid`.
-7. **Lost lanes.** If no grid cell sees a lane, the robot counts lane blobs across the whole frame. It spins away from the side with more blobs, or drives straight at `FALLBACK_SPEED` if the counts are equal.
+7. **Lost lanes.** If no grid cell sees a lane, the robot counts lane blobs across the whole frame. It spins on the spot away from the boundary with more blobs (mostly yellow: turn right, mostly blue: turn left), or drives straight at `FALLBACK_SPEED` if the counts are equal.
 8. **Output.** Both speeds are clamped to -100..100 and sent to the Teensy.
 
 ## How the Teensy Firmware Works
@@ -96,6 +109,7 @@ All of this runs on the OpenMV in [`openmv/main.py`](openmv/main.py), once per f
   - **Minimum command:** smaller non-zero commands are raised to `MIN_COMMAND` (20) so the N20s overcome static friction.
   - **Slew limiting:** the output can change by at most `SLEW_LIMIT` (75 degrees of servo angle) per update.
   - **Smoothing:** the new output is averaged with the previous one before it is written.
+  - Both act on every pass of `loop()`, which runs many times per camera frame, so they settle within microseconds. They guard against single-pass jumps rather than smoothing motion between frames.
 - **Wiring configuration.** `SWAP_MOTORS`, `LEFT_MOTOR_REVERSED` and `RIGHT_MOTOR_REVERSED` adapt the firmware to your wiring. The control code always uses `setLeft(left)` and `setRight(right)`.
 
 ## UART Protocol
@@ -121,7 +135,21 @@ openmv/
 teensy/
   platformio.ini   # Teensy 4.0, Arduino framework, PWMServo
   src/main.cpp     # motor control, kill switch, UART receive
+docs/
+  ALGORITHM.md     # step-by-step algorithm walkthrough
+  assets/          # figures, demo GIF and a real camera frame
+  visualization/   # desktop OpenMV emulator, simulator and figure generators
 ```
+
+### Desktop emulator and figures
+
+[`docs/visualization/`](docs/visualization/) can run the unmodified `openmv/main.py` on a PC. It provides a small emulation of the OpenMV API plus a simulated track and robot, and it is what produced the figures and the GIF above. It is handy for checking a change to `main.py` before flashing. Regenerate the assets from the repository root (Python 3, NumPy and Pillow):
+
+```bash
+python3 docs/visualization/make_figures.py && python3 docs/visualization/make_demo_gif.py
+```
+
+The simulation is an illustration under stated assumptions, not a model of CHOMPER's exact dynamics. See [docs/ALGORITHM.md](docs/ALGORITHM.md#desktop-emulator-and-simulation).
 
 ## Getting Started
 
