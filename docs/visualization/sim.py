@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """A small synthetic world for closed-loop tests of openmv/main.py.
 
-Everything here is a *model* written for visualisation, not CHOMPER data:
+Everything here is a model built for visualisation:
 
 * `Track`        - a flat floor with a yellow left tape and a blue right tape
                    (rasterised top-down) plus magenta box obstacles.
@@ -34,9 +34,10 @@ from openmv_emu import REPO_ROOT, WIDTH, HEIGHT, apply_h, corners_homography
 
 TEENSY_CPP = REPO_ROOT / "teensy" / "src" / "main.cpp"
 
-# Colours chosen to fall inside main.py's example LAB thresholds.
+# Colours chosen to fall inside main.py's shipped LAB thresholds.
 FLOOR_RGB = (150, 155, 155)       # LAB ~ (63, -2, -2): matches no threshold
-YELLOW_RGB = (230, 205, 75)       # LAB ~ (83, -6, 66): YELLOW_THRESHOLD
+YELLOW_RGB = (238, 230, 196)      # LAB ~ (91, -3, 17): YELLOW_THRESHOLD (pale, as
+                                  # the tape reads on CHOMPER's locked exposure)
 BLUE_RGB = (35, 100, 165)         # LAB ~ (42, 2, -40): BLUE_THRESHOLD
 BOX_TOP_RGB = (80, 40, 84)        # LAB ~ (22, 25, -17): OBSTACLE_THRESHOLD
 BOX_SIDE_RGB = (66, 32, 68)       # darker sides, still inside OBSTACLE_THRESHOLD
@@ -51,7 +52,8 @@ class Track:
 
     segments: list of ("straight", length) or ("arc", radius, degrees), where
     positive degrees turn left. The robot starts at arc length 0 facing along
-    the track; `lead_in` world units of straight track are drawn behind it.
+    the track; `lead_in` world units of straight track are drawn behind it
+    (use 0 for a closed loop, see close_loop()).
     """
 
     def __init__(self, segments, half_width=72, tape_width=6, lead_in=250,
@@ -63,20 +65,22 @@ class Track:
         # Dense centre line (one point per world unit).
         x, y, th = 0.0, -float(lead_in), math.pi / 2
         pts, heads = [(x, y)], [th]
-        segs = [("straight", lead_in)] + list(segments)
+        segs = ([("straight", lead_in)] if lead_in else []) + list(segments)
         for seg in segs:
             if seg[0] == "straight":
-                n = int(round(seg[1]))
+                n = max(1, int(round(seg[1])))
+                step = seg[1] / n
                 for _ in range(n):
-                    x += math.cos(th); y += math.sin(th)
+                    x += step * math.cos(th); y += step * math.sin(th)
                     pts.append((x, y)); heads.append(th)
             else:
                 radius, deg = seg[1], seg[2]
                 n = int(round(abs(math.radians(deg)) * radius))
                 dth = math.radians(deg) / n
+                chord = 2 * radius * math.sin(abs(dth) / 2)
                 for _ in range(n):
                     th += dth / 2
-                    x += math.cos(th); y += math.sin(th)
+                    x += chord * math.cos(th); y += chord * math.sin(th)
                     th += dth / 2
                     pts.append((x, y)); heads.append(th)
         self.centre = np.array(pts)
@@ -100,6 +104,12 @@ class Track:
     def start_pose(self):
         x, y = self.centre[self.s0]
         return float(x), float(y), float(self.heading[self.s0])
+
+    def progress(self, x, y):
+        """Arc length (world units from the start) of the centre-line point
+        nearest to (x, y)."""
+        d = (self.centre[:, 0] - x) ** 2 + (self.centre[:, 1] - y) ** 2
+        return int(np.argmin(d)) - self.s0
 
     def _rasterise(self, seed):
         margin = self.half_width + 200
@@ -345,7 +355,7 @@ class Robot:
     """Differential drive. Wheel speed follows drive * max_wheel_speed with a
     first-order lag (motor + chassis inertia)."""
 
-    def __init__(self, pose, wheel_base=14.0, max_wheel_speed=5.0, lag=0.5):
+    def __init__(self, pose, wheel_base=14.0, max_wheel_speed=9.0, lag=0.5):
         self.x, self.y, self.th = pose
         self.wheel_base = wheel_base
         self.max_wheel_speed = max_wheel_speed   # world units per frame at full drive
@@ -371,20 +381,72 @@ class Robot:
 # The course used for docs/assets/algorithm_demo.gif
 # =============================================================================
 
+def close_loop(segments, adjust, start_heading=math.pi / 2):
+    """Return `segments` with the two straights at indices `adjust` lengthened
+    or shortened so the course ends exactly where it starts. The turns must
+    add up to +360 degrees, and the two straights must not be parallel."""
+    x = y = 0.0
+    th = start_heading
+    dirs = {}
+    for k, seg in enumerate(segments):
+        if seg[0] == "straight":
+            dirs[k] = (math.cos(th), math.sin(th))
+            x += seg[1] * math.cos(th)
+            y += seg[1] * math.sin(th)
+        else:
+            r, a = seg[1], math.radians(seg[2])
+            sign = 1 if a > 0 else -1
+            cx, cy = x - sign * r * math.sin(th), y + sign * r * math.cos(th)
+            th += a
+            x, y = cx + sign * r * math.sin(th), cy - sign * r * math.cos(th)
+    assert abs(th - start_heading - 2 * math.pi) < 1e-9, "turns must add up to +360 degrees"
+    i, j = adjust
+    a, b = np.linalg.solve(np.array([dirs[i], dirs[j]]).T, [-x, -y])
+    out = list(segments)
+    out[i] = ("straight", segments[i][1] + a)
+    out[j] = ("straight", segments[j][1] + b)
+    assert out[i][1] > 0 and out[j][1] > 0, "course cannot be closed with these straights"
+    return out
+
+
+# A closed lap, driven anticlockwise: two 180 degree U-turns (centre radius
+# 310) joined by straights, each with a right-left chicane of 60 degree
+# corners (radius 220). 310 is the tightest U-turn radius at which main.py
+# keeps the whole robot inside the tapes in this model.
+U_TURN_RADIUS = 310
+CHICANE_RADIUS = 220
+SEGMENTS = [
+    ("straight", 350),
+    ("arc", CHICANE_RADIUS, -60), ("straight", 30), ("arc", CHICANE_RADIUS, 60),
+    ("straight", 150),
+    ("arc", U_TURN_RADIUS, 180),
+    ("straight", 250),
+    ("arc", CHICANE_RADIUS, -60), ("straight", 30), ("arc", CHICANE_RADIUS, 60),
+    ("straight", 350),
+    ("arc", U_TURN_RADIUS, 180),
+    ("straight", 100),
+]
+
+
 def demo_track():
-    """Straight with one box on the right, then a left and a right bend.
+    """The closed lap used for docs/assets/algorithm_demo.gif.
 
     Lane: tape centres 144 units apart (DRC tracks are 1-2 m wide and use
-    36 mm tape; here a tape is 6 units). Box: 40 x 40 footprint, 50 tall.
+    36 mm tape; here a tape is 6 units). Boxes: 40 x 40 footprint, 50 tall.
     """
-    return Track(
-        [("straight", 300), ("arc", 220, 60), ("straight", 40),
-         ("arc", 220, -75), ("straight", 400)],
-        obstacles=[(180, -20, 40, 50)],
-    )
+    segments = close_loop(SEGMENTS, adjust=(0, 2))
+    starts = np.cumsum([0] + [s[1] if s[0] == "straight" else abs(math.radians(s[2])) * s[1]
+                              for s in segments])
+    # Boxes: (arc length from the start, lateral offset (+ = left), side, height).
+    obstacles = [
+        (180, 45, 40, 50),                  # first straight, near the left tape
+        (starts[6] + 130, -40, 40, 50),     # after the first U-turn, near the right tape
+        (starts[10] + 180, 45, 40, 50),     # after the second chicane, near the left tape
+    ]
+    return Track(segments, lead_in=0, obstacles=obstacles)
 
 
-def run_closed_loop(n_frames, track=None, overrides=None):
+def run_closed_loop(n_frames, track=None, overrides=None, robot_kwargs=None):
     """Drive the unmodified openmv/main.py around `track` for n_frames.
 
     Loop per frame: main.py sends [left, right] -> TeensyModel decodes and
@@ -399,7 +461,7 @@ def run_closed_loop(n_frames, track=None, overrides=None):
     config = load_config(overrides)
     camera = Camera(config["PERSPECTIVE_CORNERS"])
     teensy = TeensyModel()
-    robot = Robot(track.start_pose())
+    robot = Robot(track.start_pose(), **(robot_kwargs or {}))
     poses = []
 
     class TeensyPeer(UartPeer):

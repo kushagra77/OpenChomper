@@ -40,19 +40,17 @@ PERSPECTIVE_CORNERS = [(32, 4), (128, 4), (160, 51), (0, 51)]
 POSITION = (80, 100)
 
 # --- Colour thresholds (LAB: L_min, L_max, A_min, A_max, B_min, B_max) -------
-# EXAMPLE VALUES ONLY. They were tuned for one venue's lighting and will not
-# work out of the box on your track. Recalibrate them with the OpenMV IDE
-# Threshold Editor (see README.md).
+# Thresholds are lighting-dependent. Calibrate them for your venue with
+# calibrate.py and the OpenMV IDE Threshold Editor (see README.md).
 BLUE_THRESHOLD = [(24, 100, -27, 8, -64, -15)]     # right lane line
-YELLOW_THRESHOLD = [(65, 96, -14, 54, 11, 77)]     # left lane line
+YELLOW_THRESHOLD = [(77, 100, -8, 8, -6, 20)]      # left lane line
 OBSTACLE_THRESHOLD = [(0, 30, 3, 68, -22, 5)]      # purple obstacles
 
 # --- Blob detection ----------------------------------------------------------
 MASK_CLOSE_SIZE = 2           # dilate then erode each mask by this many px
 GRID_OVERLAP = 2              # extra px on each 20x20 sampling cell
-# Minimum blob size inside a sampling cell / the obstacle ROI. CHOMPER raced
-# with the OpenMV default of 10. If you get false detections, try raising them
-# (around 140 for lanes and 600 for obstacles is a reasonable start).
+# Minimum blob size inside a sampling cell / the obstacle ROI. CHOMPER races
+# with the OpenMV default of 10. Raise them to reject small false detections.
 LANE_BLOB_MIN_PIXELS = 10
 OBSTACLE_BLOB_MIN_PIXELS = 10
 OBSTACLE_ROI = (10, 20, 150, 80)   # (x, y, w, h) searched for obstacles
@@ -276,9 +274,8 @@ while True:
     # around it as if it were part of that boundary: added to the left lane
     # it is passed on the right, added to the right lane it is passed on the
     # left (the default when the lane counts are equal).
-    # Note: the average distances below divide by the number of ALL points in
-    # that lane, including those outside OBSTACLE_LANE_FRACTION that were not
-    # summed.
+    # The average distance is the sum over the points inside
+    # OBSTACLE_LANE_FRACTION divided by the lane's total point count.
     if obstacle_blob is not None:
         area = obstacle_blob.area()
         if area > OBSTACLE_WEIGHT_AREA:
@@ -333,8 +330,8 @@ while True:
     else:
         detected = OBSTACLE_NONE
 
-    # Sampling grid overlay. It is drawn before the whole-frame blob count
-    # below, which is how CHOMPER was tuned, so it is not gated on TESTING.
+    # Sampling grid overlay, drawn on every frame (not only when TESTING) and
+    # before the whole-frame blob count below. CHOMPER is tuned this way.
     for r in all_rects:
         img.draw_rectangle(r, color=(0, 255, 0))
 
@@ -382,8 +379,7 @@ while True:
     # --- Control -------------------------------------------------------------
     # Forward speed grows with the steering vector's length: many near,
     # agreeing lane points give a long vector, far or conflicting points a
-    # short one. Every get_vector() term is at most about 8.9 long, so their
-    # mean stays below MAX_VECTOR_MAG and base_speed below MAX_SPEED.
+    # short one.
     mod = min(MAX_VECTOR_MAG, max(MIN_VECTOR_MAG, mod))
     base_speed = MIN_SPEED + mod / MAX_VECTOR_MAG * (MAX_SPEED - MIN_SPEED)
 
@@ -396,7 +392,7 @@ while True:
     elif point_count != 0:
         error = math.sin(angle)
         integral += error
-        integral = min(MAX_INTEGRAL, integral)   # upper bound only (KI = 0 as shipped)
+        integral = min(MAX_INTEGRAL, integral)   # cap (KI = 0 as shipped)
         pid = KP * error + KD * (error - prev_error) + KI * integral
         prev_error = error
         if TESTING:

@@ -7,8 +7,8 @@ file, installs fake `sensor` and `pyb` modules, and executes it. Every call to
 camera frame and gets a record of everything main.py computed for the previous
 frame (masks, lane points, steering vector, PID state, wheel speeds).
 
-Only the behaviour main.py relies on is emulated, following the OpenMV
-firmware semantics as closely as is practical:
+It emulates the behaviour main.py relies on, following the OpenMV firmware
+semantics:
 
 * Pixels are stored as RGB565 (each channel quantised to 5/6/5 bits).
 * LAB thresholds use standard CIELAB (sRGB, D65), L 0..100, A/B -128..127,
@@ -21,9 +21,9 @@ firmware semantics as closely as is practical:
 * `find_blobs` uses 4-connected flood fill, the `pixels_threshold` and
   `area_threshold` filters, and OpenMV's bounding-box merge (with `margin`).
 
-Known simplifications: the `x_stride`/`y_stride` seed skipping is not modelled
-(it only matters for blobs of one or two pixels, far below the thresholds in
-use), and the drawing helpers only cover what main.py calls.
+The `x_stride`/`y_stride` seed skipping is not modelled (it affects only blobs
+of one or two pixels, far below the thresholds in use), and the drawing
+helpers cover what main.py calls.
 
 Requires: numpy. No OpenMV hardware or firmware needed.
 """
