@@ -130,11 +130,17 @@ if not TESTING:
     speaking = False
     print("Handshake received:", uart.readchar())
 
-# Sampling grid. Each cell is searched for its largest blob.
-#   common_rects: full-width band across the top (far) part of the view,
-#                 searched for both lanes.
-#   left_rects:   bottom-left corner, searched for the yellow (left) lane only.
-#   right_rects:  bottom-right corner, searched for the blue (right) lane only.
+# Sampling grid, in corrected-image coordinates. Cells start every 20 px and
+# are CELL = 22 px wide, so neighbours overlap by GRID_OVERLAP px. Each cell is
+# searched for its largest blob, whose centroid becomes one lane point.
+#   common_rects: 8 x 4 cells, x 0..160, y 0..82: full-width band across the
+#                 top (far) part of the view, searched for both lanes because
+#                 in a bend either tape can sweep across the whole width.
+#   left_rects:   3 x 2 cells, x 0..62, y 80..122: bottom-left corner,
+#                 searched for the yellow (left) lane only.
+#   right_rects:  3 x 2 cells, x 100..162, y 80..122: bottom-right corner,
+#                 searched for the blue (right) lane only.
+# The bottom-centre window around POSITION is not searched.
 CELL = 20 + GRID_OVERLAP
 common_rects = []
 left_rects = []
@@ -160,9 +166,19 @@ MASK_WHITE = [(90, 100)]      # matches white pixels in a binarised mask
 
 
 def get_vector(points, left_lane=False):
-    """Sum of the offsets from POSITION to each point, each rotated 90 degrees
-    (in opposite directions for the left and right lanes) and divided by a
-    clamped distance term, so nearer points pull harder."""
+    """Sum of one steering term per lane point, in image coordinates
+    (x right, y down).
+
+    Each term is the offset (x, y) from POSITION to the point, rotated 90
+    degrees: (-y, x) for the left lane and (y, -x) for the right lane. A tape
+    running alongside the robot on its own side therefore yields a forward
+    term, and a tape crossing in front pushes the robot away from it.
+
+    The rotated offset is divided by
+        dist = |offset| * clamp(|offset|, NEAR, FAR) / VECTOR_DIST_SCALE,
+    so each term has length VECTOR_DIST_SCALE / clamp(|offset|): about 8.9 for
+    points closer than VECTOR_NEAR_CLAMP, 2.5 beyond VECTOR_FAR_CLAMP. Nearer
+    points pull harder."""
     totx = 0
     toty = 0
     for point in points:
@@ -191,6 +207,8 @@ def get_blob(img, roi, pixels):
     return None
 
 
+# Binary mask of one colour. Dilate then erode (a morphological "close") fills
+# small gaps and holes in the tape so each cell sees one solid blob.
 def make_mask(img, threshold):
     mask = img.binary(threshold, copy=True)
     mask.dilate(MASK_CLOSE_SIZE)
@@ -222,6 +240,8 @@ while True:
         continue
 
     # --- Vision --------------------------------------------------------------
+    # Warp to a top-down view, threshold each colour into its own binary mask,
+    # then sample the lane masks cell by cell (see the sampling grid above).
     img = sensor.snapshot().rotation_corr(corners=PERSPECTIVE_CORNERS)
     if TESTING:
         img.draw_cross(POSITION[0], POSITION[1], size=3)
@@ -252,7 +272,13 @@ while True:
 
     # --- Obstacle handling ---------------------------------------------------
     # Decide which lane the obstacle belongs to, then add it to that lane's
-    # points with a weight that grows with its size.
+    # points with a weight that grows with its size. The robot then steers
+    # around it as if it were part of that boundary: added to the left lane
+    # it is passed on the right, added to the right lane it is passed on the
+    # left (the default when the lane counts are equal).
+    # Note: the average distances below divide by the number of ALL points in
+    # that lane, including those outside OBSTACLE_LANE_FRACTION that were not
+    # summed.
     if obstacle_blob is not None:
         area = obstacle_blob.area()
         if area > OBSTACLE_WEIGHT_AREA:
@@ -313,6 +339,8 @@ while True:
         img.draw_rectangle(r, color=(0, 255, 0))
 
     # Whole-frame lane blob counts, used only when no grid cell sees a lane.
+    # They threshold the colour image directly (no dilate/erode), with the
+    # find_blobs defaults, after the grid lines above were drawn into it.
     point_count = len(left_points) + len(right_points)
     right_overall = len(img.find_blobs(BLUE_THRESHOLD, merge=True))
     left_overall = len(img.find_blobs(YELLOW_THRESHOLD, merge=True))
@@ -325,6 +353,8 @@ while True:
     if point_count != 0:
         left_x, left_y = get_vector(left_points, left_lane=True)
         right_x, right_y = get_vector(right_points, left_lane=False)
+        # Mean term, re-expressed in robot axes: image y points down and
+        # image x points right, so final_x = forward and final_y = left.
         final_x = -1 * (left_y + right_y) / point_count
         final_y = -1 * (left_x + right_x) / point_count
 
@@ -350,6 +380,10 @@ while True:
         mod = math.sqrt(final_x**2 + final_y**2)
 
     # --- Control -------------------------------------------------------------
+    # Forward speed grows with the steering vector's length: many near,
+    # agreeing lane points give a long vector, far or conflicting points a
+    # short one. Every get_vector() term is at most about 8.9 long, so their
+    # mean stays below MAX_VECTOR_MAG and base_speed below MAX_SPEED.
     mod = min(MAX_VECTOR_MAG, max(MIN_VECTOR_MAG, mod))
     base_speed = MIN_SPEED + mod / MAX_VECTOR_MAG * (MAX_SPEED - MIN_SPEED)
 
@@ -362,13 +396,15 @@ while True:
     elif point_count != 0:
         error = math.sin(angle)
         integral += error
-        integral = min(MAX_INTEGRAL, integral)
+        integral = min(MAX_INTEGRAL, integral)   # upper bound only (KI = 0 as shipped)
         pid = KP * error + KD * (error - prev_error) + KI * integral
         prev_error = error
         if TESTING:
             print("error:", error, "pid:", pid)
         if abs(angle) >= SPIN_TURN_ANGLE:
-            # Very large heading error: turn on the spot.
+            # Very large heading error (including every backwards vector,
+            # which was saturated to +/-90 degrees above): turn on the spot.
+            # The PID state above is still updated.
             if angle > 0:
                 left_val = -PURE_TURN_SPEED
                 right_val = PURE_TURN_SPEED
@@ -379,8 +415,10 @@ while True:
             left_val = base_speed - pid
             right_val = base_speed + pid
     else:
-        # No lane points in the grid: spin towards the side with more lane
-        # blobs anywhere in the frame, or go straight if it is a tie.
+        # No lane points in the grid: spin on the spot away from the boundary
+        # with more blobs anywhere in the frame (mostly yellow = left
+        # boundary -> turn right, mostly blue -> turn left), or drive straight
+        # if it is a tie (including when nothing is visible at all).
         integral = 0
         prev_error = 0
         if left_overall > right_overall:

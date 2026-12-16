@@ -49,10 +49,11 @@ sensor.set_auto_exposure(False)
 
 clock = time.clock()
 
-LEFT_ROI = (0, 0, 80, 120)
-RIGHT_ROI = (80, 0, 80, 120)
-WHITE = [(90, 100)]
-missed_frames = 0
+LEFT_ROI = (0, 0, 80, 120)     # left half of the view: expect the yellow line
+RIGHT_ROI = (80, 0, 80, 120)   # right half of the view: expect the blue line
+WHITE = [(90, 100)]            # L range only: white pixels of the binarised
+                               # image, or bright regions when BINARIZE is False
+missed_frames = 0              # frames where fewer than two blobs were found
 
 while True:
     clock.tick()

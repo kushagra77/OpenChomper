@@ -92,6 +92,8 @@ void setup() {
 
 void loop() {
   // Kill switch off: stop, and drop any stale commands the first time round.
+  // (While it stays off, Serial1 is not read, so the camera's commands queue
+  // up in the receive buffer until the switch is turned on again.)
   if (pwm_width != KILL_SWITCH_RUN_WIDTH_MS) {
     stop();
     left_val = 0;
@@ -148,6 +150,13 @@ void setRight(float command) {
 
 // Slew-limit the new output against the previous one, then average the two
 // for extra smoothing.
+//
+// loop() calls this on every pass, not once per camera frame, and loop()
+// runs many times between frames. Both steps therefore act per pass: the
+// output reaches a new command within a handful of passes (microseconds), so
+// they catch single-pass jumps rather than smoothing over frames. The integer
+// average rounds down, so a target approached from below settles 1 degree
+// short of it (e.g. 91 instead of SERVO_NEUTRAL after reversing).
 void writeMotor(PWMServo &motor, float command) {
   int signal = commandToAngle(command);
   int prev = motor.read();
@@ -173,7 +182,10 @@ int commandToAngle(float command) {
 
 // ---------------------------- KILL SWITCH ------------------------------------
 
-// Measures the RC receiver pulse width on every edge.
+// Measures the RC receiver pulse width on every edge. millis() has 1 ms
+// resolution: a pulse of T ms reads as floor(T) or floor(T) + 1 depending on
+// when it starts. Only a pulse of exactly 2.0 ms always reads 2, and an "off"
+// pulse longer than 1.0 ms can occasionally read 2.
 void pwm_isr() {
   if (digitalRead(KILL_SWITCH_PIN) == HIGH) {
     pwm_start = millis();
